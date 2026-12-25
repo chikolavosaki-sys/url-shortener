@@ -1,55 +1,90 @@
-import random
+import secrets
 import string
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from sqlalchemy import update
-from app.models.url import URL
-from app.schemas.url import URLCreate
+
 from app.core.config import settings
+from app.models.url import URL
+from app.schemas.url import RESERVED_CODES, URLCreate
 from app.services.cache_service import get_cached_url, set_cached_url
 
+ALPHABET = string.ascii_letters + string.digits
+MAX_ATTEMPTS = 5
 
-def _generate_code(length: int) -> str:
-    return "".join(random.choices(string.ascii_letters + string.digits, k=length))
+
+class CodeTakenError(Exception):
+    """The requested custom code already exists."""
+
+
+class CodeGenerationError(Exception):
+    """No free random code was found after several attempts."""
+
+
+class LinkExpiredError(Exception):
+    """The link exists but its expiry time has passed."""
+
+
+def _generate_code() -> str:
+    while True:
+        code = "".join(
+            secrets.choice(ALPHABET) for _ in range(settings.short_code_length)
+        )
+        if code.lower() not in RESERVED_CODES:
+            return code
 
 
 def create_short_url(db: Session, payload: URLCreate) -> URL:
-    code = payload.custom_code
+    """Insert first and let the UNIQUE index reject duplicates.
 
-    if code:
-        if db.query(URL).filter(URL.short_code == code).first():
-            raise ValueError(f"Code '{code}' is already in use.")
-    else:
-        for _ in range(5):
-            code = _generate_code(settings.short_code_length)
-            if not db.query(URL).filter(URL.short_code == code).first():
-                break
-        else:
-            raise RuntimeError("Could not generate a unique code. Try again.")
+    Checking "is this code free?" before inserting leaves a gap in which
+    another request can take the same code. The database has no such gap.
+    """
+    expires_at = None
+    if payload.expires_in_days is not None:
+        expires_at = datetime.now(UTC) + timedelta(days=payload.expires_in_days)
 
-    url_obj = URL(original_url=str(payload.original_url), short_code=code)
-    db.add(url_obj)
-    db.commit()
-    db.refresh(url_obj)
-    return url_obj
+    for _ in range(MAX_ATTEMPTS):
+        url_obj = URL(
+            original_url=str(payload.original_url),
+            short_code=payload.custom_code or _generate_code(),
+            expires_at=expires_at,
+        )
+        db.add(url_obj)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if payload.custom_code:
+                raise CodeTakenError(payload.custom_code) from None
+            continue
+        return url_obj
+
+    raise CodeGenerationError
 
 
-async def resolve_url(db: Session, short_code: str) -> URL | None:
-    cached = await get_cached_url(short_code)
-    if cached:
-        db.execute(update(URL).where(URL.short_code == short_code).values(clicks=URL.clicks + 1))
-        db.commit()
-        return URL(short_code=short_code, original_url=cached, clicks=0)
+def resolve_url(db: Session, short_code: str) -> str | None:
+    """Return the original URL: Redis first, then PostgreSQL."""
+    cached = get_cached_url(short_code)
+    if cached is not None:
+        return cached
 
-    url_obj = db.query(URL).filter(URL.short_code == short_code).first()
-    if not url_obj:
+    url_obj = get_url(db, short_code)
+    if url_obj is None:
         return None
 
-    await set_cached_url(short_code, url_obj.original_url)
-    url_obj.clicks += 1
-    db.commit()
-    db.refresh(url_obj)
-    return url_obj
+    seconds_left = None
+    if url_obj.expires_at is not None:
+        remaining = url_obj.expires_at - datetime.now(UTC)
+        if remaining <= timedelta(0):
+            raise LinkExpiredError
+        seconds_left = int(remaining.total_seconds())
+
+    set_cached_url(short_code, url_obj.original_url, max_ttl=seconds_left)
+    return url_obj.original_url
 
 
-def get_url_stats(db: Session, short_code: str) -> URL | None:
-    return db.query(URL).filter(URL.short_code == short_code).first()
+def get_url(db: Session, short_code: str) -> URL | None:
+    return db.scalar(select(URL).where(URL.short_code == short_code))

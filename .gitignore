@@ -5,5 +5,4 @@ __pycache__/
 *.pyo
 .pytest_cache/
 .vscode/
-alembic/versions/
-*.egg-info/
+*.egg-info/.ruff_cache/

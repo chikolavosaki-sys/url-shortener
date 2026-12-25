@@ -1,0 +1,27 @@
+# Render Blueprint: creates the web app and its Redis-compatible cache.
+# PostgreSQL lives on Neon, because Render's free database expires in 30 days.
+services:
+  - type: web
+    name: url-shortener
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass # deploy only after CI is green
+    envVars:
+      - key: DATABASE_URL
+        sync: false # Render asks for this once; paste the Neon URL
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: url-shortener-cache
+          property: connectionString
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip # set by Cloudflare, which fronts Render
+
+  - type: keyvalue
+    name: url-shortener-cache
+    plan: free
+    region: singapore
+    ipAllowList: [] # reachable only from our own services
+    maxmemoryPolicy: allkeys-lru
